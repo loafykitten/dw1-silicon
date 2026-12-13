@@ -80,11 +80,13 @@ fn main() {
         println!("cargo:rustc-cfg=dw1_fixture_card");
     }
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let decomp = manifest
-        .join("../../decomp")
-        .canonicalize()
-        .expect("decomp/ submodule missing: run `git submodule update --init decomp`");
-    let workspace = manifest.join("../..").canonicalize().unwrap();
+    let decomp = unverbatim(
+        manifest
+            .join("../../decomp")
+            .canonicalize()
+            .expect("decomp/ submodule missing: run `git submodule update --init decomp`"),
+    );
+    let workspace = unverbatim(manifest.join("../..").canonicalize().unwrap());
 
     let native_include = manifest.join("include");
     let psyq_include = decomp.join("external/psyq_headers/mw_lib41/include");
@@ -106,6 +108,10 @@ fn main() {
     let objects_dir = out.join("sjis");
 
     let mut build = cc::Build::new();
+    // Clang on every host: the flags below (-fwrapv & co.) are GCC/Clang flags that MSVC
+    // rejects, and DW1_CC allows overriding the compiler on unusual hosts.
+    println!("cargo:rerun-if-env-changed=DW1_CC");
+    build.compiler(env::var("DW1_CC").unwrap_or_else(|_| "clang".into()));
     build
         .std("gnu99")
         .warnings(true)
@@ -134,7 +140,11 @@ fn main() {
         .flag("-fno-optimize-sibling-calls")
         // Noise from matching-decomp style, not ABI hazards (docs/phase1-report.md).
         .flag("-Wno-unknown-pragmas")
-        .flag("-Wno-unused-parameter");
+        .flag("-Wno-unused-parameter")
+        // Newer clang promotes these K&R-era warnings to errors; the game C relies on the
+        // old tolerance, and 64-bit host ABIs make none of them a hazard.
+        .flag("-Wno-error=incompatible-pointer-types")
+        .flag("-Wno-error=implicit-function-declaration");
     // `DW1_SANITIZE=undefined` (or `address`, comma lists as clang takes them) compiles the game
     // C with clang's sanitizers, to find PS1-isms that don't crash at once; link the runtime with
     // `RUSTFLAGS="-C link-arg=-fsanitize=<same>"` and a separate `CARGO_TARGET_DIR`. Off by
@@ -177,7 +187,9 @@ fn main() {
                 let copy = objects_dir.join(rel);
                 fs::create_dir_all(copy.parent().unwrap()).unwrap();
                 // Diagnostics and debug info keep pointing at the original file.
-                let body = format!("#line 1 \"{}\"\n{encoded}", path.display());
+                // Backslashes in a `#line` filename are escape sequences to clang; use `/`.
+                let shown = path.display().to_string().replace('\\', "/");
+                let body = format!("#line 1 \"{shown}\"\n{encoded}");
                 write_if_changed(&copy, &body);
                 copy
             }
@@ -216,8 +228,14 @@ fn main() {
     overlay_build.compile("decomp_overlays");
     write_if_changed(&out.join("overlays_table.rs"), &overlays::table(&overlay_files));
 
-    check_host_symbols(&out.join("libdecomp.a"));
-    check_host_symbols(&out.join("libdecomp_overlays.a"));
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        check_host_symbols(&out.join("libdecomp.a"));
+        check_host_symbols(&out.join("libdecomp_overlays.a"));
+    } else {
+        // The check reads macOS's .tbd export lists through `xcrun`. On other hosts the
+        // whole-archive link still fails on any unresolved symbol.
+        println!("cargo::warning=host-symbol check skipped (macOS only)");
+    }
 
     generate_bindings(&cpp_args, &out);
 
@@ -314,16 +332,29 @@ fn generate_text_headers(decomp: &Path, python: &Path, generated: &Path) {
 }
 
 /// The Python that runs the decomp's tools: `DW1_PYTHON`, else the workspace's `.venv`, else
-/// `python3` (docs/toolchain.md).
+/// `python3`, else `python` (docs/toolchain.md).
 fn python(workspace: &Path) -> PathBuf {
     env::var_os("DW1_PYTHON")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let venv = workspace.join(".venv/bin/python");
             if venv.exists() {
-                venv
-            } else {
+                return venv;
+            }
+            let venv_win = workspace.join(".venv/Scripts/python.exe");
+            if venv_win.exists() {
+                return venv_win;
+            }
+            if Command::new("python3")
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
                 "python3".into()
+            } else {
+                "python".into()
             }
         })
 }
@@ -373,6 +404,13 @@ fn cp932_table(python: &Path, chars: impl Iterator<Item = char>) -> BTreeMap<cha
             (c, bytes)
         })
         .collect()
+}
+
+/// `canonicalize` yields `\\?\` verbatim paths on Windows, which clang's `-I` handling
+/// rejects; strip the prefix so include paths and `#line` directives stay ordinary.
+fn unverbatim(p: PathBuf) -> PathBuf {
+    let s = p.as_os_str().to_string_lossy().into_owned();
+    PathBuf::from(s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s))
 }
 
 /// Writes `path` only when its contents change, so unchanged copies don't recompile.
